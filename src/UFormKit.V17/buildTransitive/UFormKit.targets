@@ -11,6 +11,13 @@
     <Copy SourceFiles="@(UFormKitContentFiles)" DestinationFiles="@(UFormKitContentFiles->'$(MSBuildProjectDirectory)\App_Plugins\UFormKit\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 
+  <Target Name="IncludeUFormKitAssetsInPublish" BeforeTargets="AssignTargetPaths" DependsOnTargets="CopyUFormKitAssets">
+    <ItemGroup>
+      <Content Remove="App_Plugins\UFormKit\**" />
+      <Content Include="App_Plugins\UFormKit\**" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="ClearUFormKitAssets" BeforeTargets="Clean">
     <ItemGroup>
       <UFormKitDir Include="$(MSBuildProjectDirectory)\App_Plugins\UFormKit\" />

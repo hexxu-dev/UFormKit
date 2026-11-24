@@ -29,13 +29,9 @@
     <Description>UForm Kit is a package for Umbraco which enables you to create and manage multiple contact forms on your site.</Description>
     <Authors>Hexxu Services ltd</Authors>
     <Copyright>Copyright (c) Hexxu Services ltd 2026</Copyright>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <PackageReleaseNotes>
-Support for Umbraco 17 (.NET 10). Umbraco 10-13 sites stay on the 1.x line.
-
-Breaking: Umbraco 14 removed macros, so the insertUForm macro is gone - place forms with @await Component.InvokeAsync("UForm", new { id }) instead.
-
-The id argument now also accepts the form node's GUID key, as a Guid or as a string; integer ids keep working. The Umbraco 14+ backoffice shows the key rather than the integer id, so the key is what you can copy out of the Info tab.
+Fixed publish output missing App_Plugins/UFormKit on a clean checkout
     </PackageReleaseNotes>
     <PackageTags>umbraco plugin package umbraco-marketplace</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
