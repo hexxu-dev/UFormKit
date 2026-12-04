@@ -49,7 +49,8 @@ Fixed publish output missing App_Plugins/UFormKit on a clean checkout
 
   <ItemGroup>
     <PackageReference Include="Umbraco.Cms.Web.Website" Version="[17.0,18)" />
-    <!-- Add Umbraco.Cms.Api.Management only if you expose backoffice HTTP endpoints. -->
+    <!-- UFormKit Management API (ManagementApi\): backoffice HTTP endpoints used by the UFormKit MCP server. -->
+    <PackageReference Include="Umbraco.Cms.Api.Management" Version="[17.0,18)" />
   </ItemGroup>
 
   <ItemGroup>
