@@ -1,10 +1,13 @@
 using System.Net;
 using System.Reflection;
 using Umbraco.Cms.Core;
+using Umbraco.Cms.Core.Actions;
 using Umbraco.Cms.Core.Models;
+using Umbraco.Cms.Core.Models.Membership;
 using Umbraco.Cms.Core.Persistence.Querying;
 using Umbraco.Cms.Core.Scoping;
 using Umbraco.Cms.Core.Services;
+using Umbraco.Cms.Core.Services.AuthorizationStatus;
 using Umbraco.Extensions;
 using UFormKit.Helpers;
 using UFormKit.ManagementApi.Models;
@@ -24,6 +27,9 @@ public enum UFormKitOperationStatus
     PublishFailed,
     DeleteFailed,
     InvalidPaging,
+    Forbidden,
+    TooManySubmissions,
+    InvalidName,
 }
 
 public sealed record UFormKitResult<T>(UFormKitOperationStatus Status, T? Value = default, string? Message = null)
@@ -39,37 +45,41 @@ public sealed record UFormKitResult<T>(UFormKitOperationStatus Status, T? Value 
 ///     Forms, folders and submissions are ordinary Umbraco documents (see <see cref="UFormKitAliases" />).
 ///     This service is the only place that knows how they map to the API models.
 /// </summary>
+/// <remarks>
+///     Every method takes the calling user and checks their content permissions (start nodes and
+///     per-node permissions) on the documents it touches, like Umbraco's own content services.
+/// </remarks>
 public interface IUFormKitManagementService
 {
     UFormKitInfoResponseModel GetInfo();
 
-    IReadOnlyList<FormFolderResponseModel> GetFolders();
+    Task<IReadOnlyList<FormFolderResponseModel>> GetFoldersAsync(IUser user);
 
-    UFormKitResult<FormFolderResponseModel> CreateFolder(string name, int userId);
+    Task<UFormKitResult<FormFolderResponseModel>> CreateFolderAsync(string name, IUser user);
 
-    UFormKitResult<(IReadOnlyList<FormSummaryResponseModel> Items, long Total)> GetForms(int skip, int take, Guid? folderId, string? filter);
+    Task<UFormKitResult<(IReadOnlyList<FormSummaryResponseModel> Items, long Total)>> GetFormsAsync(int skip, int take, Guid? folderId, string? filter, IUser user);
 
-    FormResponseModel? GetForm(Guid id);
+    Task<UFormKitResult<FormResponseModel>> GetFormAsync(Guid id, IUser user);
 
-    UFormKitResult<FormResponseModel> CreateForm(CreateFormRequestModel request, int userId);
+    Task<UFormKitResult<FormResponseModel>> CreateFormAsync(CreateFormRequestModel request, IUser user);
 
-    UFormKitResult<FormResponseModel> UpdateForm(Guid id, UpdateFormRequestModel request, int userId);
+    Task<UFormKitResult<FormResponseModel>> UpdateFormAsync(Guid id, UpdateFormRequestModel request, IUser user);
 
-    UFormKitResult<FormResponseModel> PublishForm(Guid id, int userId);
+    Task<UFormKitResult<FormResponseModel>> PublishFormAsync(Guid id, IUser user);
 
     TemplateValidationResponseModel ValidateTemplate(ValidateTemplateRequestModel request);
 
-    UFormKitResult<TemplateValidationResponseModel> ValidateForm(Guid id);
+    Task<UFormKitResult<TemplateValidationResponseModel>> ValidateFormAsync(Guid id, IUser user);
 
-    UFormKitResult<(IReadOnlyList<SubmissionResponseModel> Items, long Total)> GetSubmissions(Guid formId, int skip, int take, DateTime? from, DateTime? to);
+    Task<UFormKitResult<(IReadOnlyList<SubmissionResponseModel> Items, long Total)>> GetSubmissionsAsync(Guid formId, int skip, int take, DateTime? from, DateTime? to, IUser user);
 
-    SubmissionResponseModel? GetSubmission(Guid id);
+    Task<UFormKitResult<SubmissionResponseModel>> GetSubmissionAsync(Guid id, IUser user);
 
-    UFormKitResult<IReadOnlyList<SubmissionResponseModel>> GetAllSubmissions(Guid formId, DateTime? from, DateTime? to);
+    Task<UFormKitResult<IReadOnlyList<SubmissionResponseModel>>> GetAllSubmissionsAsync(Guid formId, DateTime? from, DateTime? to, IUser user);
 
-    UFormKitResult<bool> DeleteSubmission(Guid id, int userId);
+    Task<UFormKitResult<bool>> DeleteSubmissionAsync(Guid id, IUser user);
 
-    UFormKitResult<PurgeSubmissionsResponseModel> PurgeSubmissions(Guid formId, DateTime olderThan, bool dryRun, int userId);
+    Task<UFormKitResult<PurgeSubmissionsResponseModel>> PurgeSubmissionsAsync(Guid formId, DateTime olderThan, bool dryRun, IUser user);
 }
 
 public class UFormKitManagementService : IUFormKitManagementService
@@ -79,18 +89,24 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     private const int BatchSize = 500;
 
+    /// <summary>Most submissions one export returns; narrow the date range for more.</summary>
+    public const int MaxExportSubmissions = 5000;
+
     private readonly IContentService _contentService;
     private readonly IContentTypeService _contentTypeService;
     private readonly ICoreScopeProvider _scopeProvider;
+    private readonly IContentPermissionService _contentPermissionService;
 
     public UFormKitManagementService(
         IContentService contentService,
         IContentTypeService contentTypeService,
-        ICoreScopeProvider scopeProvider)
+        ICoreScopeProvider scopeProvider,
+        IContentPermissionService contentPermissionService)
     {
         _contentService = contentService;
         _contentTypeService = contentTypeService;
         _scopeProvider = scopeProvider;
+        _contentPermissionService = contentPermissionService;
     }
 
     public UFormKitInfoResponseModel GetInfo()
@@ -107,8 +123,8 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     // ---------------------------------------------------------------- folders
 
-    public IReadOnlyList<FormFolderResponseModel> GetFolders() =>
-        GetAllOfType(UFormKitAliases.FolderType)
+    public async Task<IReadOnlyList<FormFolderResponseModel>> GetFoldersAsync(IUser user) =>
+        (await WhereAllowedAsync(user, GetAllOfType(UFormKitAliases.FolderType), ActionBrowse.ActionLetter))
             .Select(folder => new FormFolderResponseModel
             {
                 Id = folder.Key,
@@ -117,19 +133,26 @@ public class UFormKitManagementService : IUFormKitManagementService
             })
             .ToList();
 
-    public UFormKitResult<FormFolderResponseModel> CreateFolder(string name, int userId)
+    public async Task<UFormKitResult<FormFolderResponseModel>> CreateFolderAsync(string name, IUser user)
     {
-        var folder = _contentService.Create(name, Constants.System.Root, UFormKitAliases.FolderType, userId);
-        if (!_contentService.Save(folder, userId).Success)
+        // Folders go at the content root and are published straight away.
+        var rootAccess = await _contentPermissionService.AuthorizeRootAccessAsync(user, new HashSet<string> { ActionNew.ActionLetter, ActionPublish.ActionLetter });
+        if (rootAccess != ContentAuthorizationStatus.Success)
+        {
+            return UFormKitResult<FormFolderResponseModel>.Fail(UFormKitOperationStatus.Forbidden, "You don't have permission to create and publish documents at the content root.");
+        }
+
+        var folder = _contentService.Create(name, Constants.System.Root, UFormKitAliases.FolderType, user.Id);
+        if (!_contentService.Save(folder, user.Id).Success)
         {
             return UFormKitResult<FormFolderResponseModel>.Fail(UFormKitOperationStatus.SaveFailed, "The folder could not be saved.");
         }
 
         // Folders hold no front-end content, but an unpublished parent blocks publishing its forms.
-        var publish = _contentService.Publish(folder, new[] { "*" }, userId);
+        var publish = _contentService.Publish(folder, new[] { "*" }, user.Id);
         if (!publish.Success)
         {
-            return UFormKitResult<FormFolderResponseModel>.Fail(UFormKitOperationStatus.PublishFailed, $"The folder was saved but could not be published: {publish.Result}.");
+            return UFormKitResult<FormFolderResponseModel>.Fail(UFormKitOperationStatus.PublishFailed, $"The folder {folder.Key} was saved but could not be published: {publish.Result}.");
         }
 
         return UFormKitResult<FormFolderResponseModel>.Ok(new FormFolderResponseModel { Id = folder.Key, Name = folder.Name ?? name });
@@ -137,23 +160,16 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     // ---------------------------------------------------------------- forms
 
-    public UFormKitResult<(IReadOnlyList<FormSummaryResponseModel> Items, long Total)> GetForms(int skip, int take, Guid? folderId, string? filter)
+    public async Task<UFormKitResult<(IReadOnlyList<FormSummaryResponseModel> Items, long Total)>> GetFormsAsync(int skip, int take, Guid? folderId, string? filter, IUser user)
     {
-        if (!TryGetPage(skip, take, out var pageIndex, out var pageSize))
+        if (!TryGetPage(skip, take, out _, out _))
         {
             return UFormKitResult<(IReadOnlyList<FormSummaryResponseModel>, long)>.Fail(UFormKitOperationStatus.InvalidPaging, "take must be 1-1000 and skip a non-negative multiple of take.");
         }
 
         var query = _scopeProvider.CreateQuery<IContent>().Where(x => x.Trashed == false);
-        if (!string.IsNullOrWhiteSpace(filter))
-        {
-            query = query.Where(x => x.Name!.Contains(filter));
-        }
 
-        var ordering = Ordering.By("name");
         IEnumerable<IContent> forms;
-        long total;
-
         if (folderId.HasValue)
         {
             var folder = GetOfType(folderId.Value, UFormKitAliases.FolderType);
@@ -162,34 +178,51 @@ public class UFormKitManagementService : IUFormKitManagementService
                 return UFormKitResult<(IReadOnlyList<FormSummaryResponseModel>, long)>.Fail(UFormKitOperationStatus.FolderNotFound, $"No UForm Kit folder with id {folderId}.");
             }
 
-            forms = _contentService.GetPagedChildren(folder.Id, pageIndex, pageSize, out total, query, ordering);
+            if (!await IsAllowedAsync(user, folder, ActionBrowse.ActionLetter))
+            {
+                return Forbidden<(IReadOnlyList<FormSummaryResponseModel>, long)>("browse", folder);
+            }
+
+            forms = _contentService.GetPagedChildren(folder.Id, 0, int.MaxValue, out _, query, Ordering.By("name"))
+                .Where(x => x.ContentType.Alias == UFormKitAliases.FormType);
         }
         else
         {
-            var formType = _contentTypeService.Get(UFormKitAliases.FormType);
-            if (formType is null)
-            {
-                return UFormKitResult<(IReadOnlyList<FormSummaryResponseModel>, long)>.Ok((Array.Empty<FormSummaryResponseModel>(), 0));
-            }
-
-            forms = _contentService.GetPagedOfType(formType.Id, pageIndex, pageSize, out total, query, ordering);
+            forms = GetAllOfType(UFormKitAliases.FormType, query);
         }
 
-        var items = forms
-            .Where(x => x.ContentType.Alias == UFormKitAliases.FormType)
+        // Match the name in memory: a SQL LIKE would treat % and _ in the filter as wildcards.
+        // All forms are read anyway, because permissions are checked per form before paging.
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            forms = forms.Where(x => x.Name?.Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase) == true);
+        }
+
+        // Filter by the user's permissions before paging, so pages and the total only count forms they can see.
+        var allowed = await WhereAllowedAsync(user, forms, ActionBrowse.ActionLetter);
+        var items = allowed
+            .Skip(skip)
+            .Take(take)
             .Select(form => MapSummary(form, new FormSummaryResponseModel()))
             .ToList();
 
-        return UFormKitResult<(IReadOnlyList<FormSummaryResponseModel>, long)>.Ok((items, total));
+        return UFormKitResult<(IReadOnlyList<FormSummaryResponseModel>, long)>.Ok((items, allowed.Count));
     }
 
-    public FormResponseModel? GetForm(Guid id)
+    public async Task<UFormKitResult<FormResponseModel>> GetFormAsync(Guid id, IUser user)
     {
         var form = GetOfType(id, UFormKitAliases.FormType);
-        return form is null ? null : MapForm(form);
+        if (form is null)
+        {
+            return FormNotFound<FormResponseModel>(id);
+        }
+
+        return await IsAllowedAsync(user, form, ActionBrowse.ActionLetter)
+            ? UFormKitResult<FormResponseModel>.Ok(MapForm(form))
+            : Forbidden<FormResponseModel>("browse", form);
     }
 
-    public UFormKitResult<FormResponseModel> CreateForm(CreateFormRequestModel request, int userId)
+    public async Task<UFormKitResult<FormResponseModel>> CreateFormAsync(CreateFormRequestModel request, IUser user)
     {
         IContent? folder;
         if (request.FolderId.HasValue)
@@ -202,24 +235,34 @@ public class UFormKitManagementService : IUFormKitManagementService
         }
         else
         {
-            var folders = GetAllOfType(UFormKitAliases.FolderType).ToList();
+            var folders = await WhereAllowedAsync(user, GetAllOfType(UFormKitAliases.FolderType), ActionBrowse.ActionLetter);
             if (folders.Count != 1)
             {
                 return UFormKitResult<FormResponseModel>.Fail(
                     UFormKitOperationStatus.FolderRequired,
                     folders.Count == 0
-                        ? "The site has no UForm Kit folder. Create one first, then create the form in it."
-                        : $"The site has {folders.Count} UForm Kit folders. Pass folderId to choose one.");
+                        ? "There is no UForm Kit folder you can access. Create one first, then create the form in it."
+                        : $"There are {folders.Count} UForm Kit folders. Pass folderId to choose one.");
             }
 
             folder = folders[0];
         }
 
-        var form = _contentService.Create(request.Name, folder.Key, UFormKitAliases.FormType, userId);
+        // A new form gets its permissions from the folder it is created in.
+        if (!await IsAllowedAsync(user, folder, ActionNew.ActionLetter))
+        {
+            return Forbidden<FormResponseModel>("create forms in", folder);
+        }
 
-        var useStarterTemplate = request.Template is null;
-        form.SetValue(UFormKitAliases.Form.Template, request.Template ?? UFormKitFormDefaults.Template);
-        if (useStarterTemplate)
+        if (request.Publish && !await IsAllowedAsync(user, folder, ActionPublish.ActionLetter))
+        {
+            return Forbidden<FormResponseModel>("publish forms in", folder);
+        }
+
+        var form = _contentService.Create(request.Name, folder.Key, UFormKitAliases.FormType, user.Id);
+
+        form.SetValue(UFormKitAliases.Form.Template, UFormKitFormDefaults.Template);
+        if (request.Template is null)
         {
             foreach (var (alias, value) in UFormKitFormDefaults.StarterMail)
             {
@@ -232,16 +275,62 @@ public class UFormKitManagementService : IUFormKitManagementService
             form.SetValue(alias, value);
         }
 
-        var applied = ApplyChanges(form, null, request.Mail, request.Messages, request.Settings);
+        var applied = ApplyChanges(form, request.Template, request.Mail, request.Messages, request.Settings, user);
         if (!applied.Success)
         {
             return applied;
         }
 
-        return SaveAndMaybePublish(form, request.Publish, userId);
+        var created = SaveAndMaybePublish(form, request.Publish, user.Id);
+        if (created.Status == UFormKitOperationStatus.PublishFailed)
+        {
+            // The form exists now; a retry of the create would make a duplicate.
+            return UFormKitResult<FormResponseModel>.Fail(
+                UFormKitOperationStatus.PublishFailed,
+                $"{created.Message} The form was created with id {form.Key}: fix it with an update of that form (and publish it), do not create it again.");
+        }
+
+        return created;
     }
 
-    public UFormKitResult<FormResponseModel> UpdateForm(Guid id, UpdateFormRequestModel request, int userId)
+    public async Task<UFormKitResult<FormResponseModel>> UpdateFormAsync(Guid id, UpdateFormRequestModel request, IUser user)
+    {
+        if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
+        {
+            return UFormKitResult<FormResponseModel>.Fail(UFormKitOperationStatus.InvalidName, "name cannot be blank. Omit it to keep the current name.");
+        }
+
+        var form = GetOfType(id, UFormKitAliases.FormType);
+        if (form is null)
+        {
+            return FormNotFound<FormResponseModel>(id);
+        }
+
+        if (!await IsAllowedAsync(user, form, ActionUpdate.ActionLetter))
+        {
+            return Forbidden<FormResponseModel>("update", form);
+        }
+
+        if (request.Publish && !await IsAllowedAsync(user, form, ActionPublish.ActionLetter))
+        {
+            return Forbidden<FormResponseModel>("publish", form);
+        }
+
+        if (request.Name is not null)
+        {
+            form.Name = request.Name.Trim();
+        }
+
+        var applied = ApplyChanges(form, request.Template, request.Mail, request.Messages, request.Settings, user);
+        if (!applied.Success)
+        {
+            return applied;
+        }
+
+        return SaveAndMaybePublish(form, request.Publish, user.Id);
+    }
+
+    public async Task<UFormKitResult<FormResponseModel>> PublishFormAsync(Guid id, IUser user)
     {
         var form = GetOfType(id, UFormKitAliases.FormType);
         if (form is null)
@@ -249,29 +338,9 @@ public class UFormKitManagementService : IUFormKitManagementService
             return FormNotFound<FormResponseModel>(id);
         }
 
-        if (!string.IsNullOrWhiteSpace(request.Name))
-        {
-            form.Name = request.Name;
-        }
-
-        var applied = ApplyChanges(form, request.Template, request.Mail, request.Messages, request.Settings);
-        if (!applied.Success)
-        {
-            return applied;
-        }
-
-        return SaveAndMaybePublish(form, request.Publish, userId);
-    }
-
-    public UFormKitResult<FormResponseModel> PublishForm(Guid id, int userId)
-    {
-        var form = GetOfType(id, UFormKitAliases.FormType);
-        if (form is null)
-        {
-            return FormNotFound<FormResponseModel>(id);
-        }
-
-        return Publish(form, userId);
+        return await IsAllowedAsync(user, form, ActionPublish.ActionLetter)
+            ? Publish(form, user.Id)
+            : Forbidden<FormResponseModel>("publish", form);
     }
 
     public TemplateValidationResponseModel ValidateTemplate(ValidateTemplateRequestModel request)
@@ -293,12 +362,17 @@ public class UFormKitManagementService : IUFormKitManagementService
         }));
     }
 
-    public UFormKitResult<TemplateValidationResponseModel> ValidateForm(Guid id)
+    public async Task<UFormKitResult<TemplateValidationResponseModel>> ValidateFormAsync(Guid id, IUser user)
     {
         var form = GetOfType(id, UFormKitAliases.FormType);
         if (form is null)
         {
             return FormNotFound<TemplateValidationResponseModel>(id);
+        }
+
+        if (!await IsAllowedAsync(user, form, ActionBrowse.ActionLetter))
+        {
+            return Forbidden<TemplateValidationResponseModel>("browse", form);
         }
 
         return UFormKitResult<TemplateValidationResponseModel>.Ok(MapValidation(TemplateValidator.Validate(new TemplateValidationInput
@@ -318,7 +392,7 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     // ---------------------------------------------------------------- submissions
 
-    public UFormKitResult<(IReadOnlyList<SubmissionResponseModel> Items, long Total)> GetSubmissions(Guid formId, int skip, int take, DateTime? from, DateTime? to)
+    public async Task<UFormKitResult<(IReadOnlyList<SubmissionResponseModel> Items, long Total)>> GetSubmissionsAsync(Guid formId, int skip, int take, DateTime? from, DateTime? to, IUser user)
     {
         if (!TryGetPage(skip, take, out var pageIndex, out var pageSize))
         {
@@ -331,6 +405,11 @@ public class UFormKitManagementService : IUFormKitManagementService
             return FormNotFound<(IReadOnlyList<SubmissionResponseModel>, long)>(formId);
         }
 
+        if (!await IsAllowedAsync(user, form, ActionBrowse.ActionLetter))
+        {
+            return Forbidden<(IReadOnlyList<SubmissionResponseModel>, long)>("browse", form);
+        }
+
         var items = _contentService
             .GetPagedChildren(form.Id, pageIndex, pageSize, out var total, SubmissionQuery(from, to, null), NewestFirst())
             .Select(s => MapSubmission(s, form.Key))
@@ -339,24 +418,42 @@ public class UFormKitManagementService : IUFormKitManagementService
         return UFormKitResult<(IReadOnlyList<SubmissionResponseModel>, long)>.Ok((items, total));
     }
 
-    public SubmissionResponseModel? GetSubmission(Guid id)
+    public async Task<UFormKitResult<SubmissionResponseModel>> GetSubmissionAsync(Guid id, IUser user)
     {
         var submission = GetOfType(id, UFormKitAliases.SubmissionType);
         if (submission is null)
         {
-            return null;
+            return SubmissionNotFound<SubmissionResponseModel>(id);
+        }
+
+        if (!await IsAllowedAsync(user, submission, ActionBrowse.ActionLetter))
+        {
+            return Forbidden<SubmissionResponseModel>("browse", submission);
         }
 
         var form = _contentService.GetById(submission.ParentId);
-        return MapSubmission(submission, form?.Key ?? Guid.Empty);
+        return UFormKitResult<SubmissionResponseModel>.Ok(MapSubmission(submission, form?.Key ?? Guid.Empty));
     }
 
-    public UFormKitResult<IReadOnlyList<SubmissionResponseModel>> GetAllSubmissions(Guid formId, DateTime? from, DateTime? to)
+    public async Task<UFormKitResult<IReadOnlyList<SubmissionResponseModel>>> GetAllSubmissionsAsync(Guid formId, DateTime? from, DateTime? to, IUser user)
     {
         var form = GetOfType(formId, UFormKitAliases.FormType);
         if (form is null)
         {
             return FormNotFound<IReadOnlyList<SubmissionResponseModel>>(formId);
+        }
+
+        if (!await IsAllowedAsync(user, form, ActionBrowse.ActionLetter))
+        {
+            return Forbidden<IReadOnlyList<SubmissionResponseModel>>("browse", form);
+        }
+
+        _contentService.GetPagedChildren(form.Id, 0, 1, out var count, SubmissionQuery(from, to, null));
+        if (count > MaxExportSubmissions)
+        {
+            return UFormKitResult<IReadOnlyList<SubmissionResponseModel>>.Fail(
+                UFormKitOperationStatus.TooManySubmissions,
+                $"The form has {count} submissions in that range; an export returns at most {MaxExportSubmissions}. Narrow it with from and to, or page with the submission list.");
         }
 
         var result = new List<SubmissionResponseModel>();
@@ -372,25 +469,37 @@ public class UFormKitManagementService : IUFormKitManagementService
         return UFormKitResult<IReadOnlyList<SubmissionResponseModel>>.Ok(result);
     }
 
-    public UFormKitResult<bool> DeleteSubmission(Guid id, int userId)
+    public async Task<UFormKitResult<bool>> DeleteSubmissionAsync(Guid id, IUser user)
     {
         var submission = GetOfType(id, UFormKitAliases.SubmissionType);
         if (submission is null)
         {
-            return UFormKitResult<bool>.Fail(UFormKitOperationStatus.SubmissionNotFound, $"No submission with id {id}.");
+            return SubmissionNotFound<bool>(id);
         }
 
-        return _contentService.MoveToRecycleBin(submission, userId).Success
+        if (!await IsAllowedAsync(user, submission, ActionDelete.ActionLetter))
+        {
+            return Forbidden<bool>("delete", submission);
+        }
+
+        return _contentService.MoveToRecycleBin(submission, user.Id).Success
             ? UFormKitResult<bool>.Ok(true)
             : UFormKitResult<bool>.Fail(UFormKitOperationStatus.DeleteFailed, "The submission could not be moved to the recycle bin.");
     }
 
-    public UFormKitResult<PurgeSubmissionsResponseModel> PurgeSubmissions(Guid formId, DateTime olderThan, bool dryRun, int userId)
+    public async Task<UFormKitResult<PurgeSubmissionsResponseModel>> PurgeSubmissionsAsync(Guid formId, DateTime olderThan, bool dryRun, IUser user)
     {
         var form = GetOfType(formId, UFormKitAliases.FormType);
         if (form is null)
         {
             return FormNotFound<PurgeSubmissionsResponseModel>(formId);
+        }
+
+        // Submissions inherit their permissions from the form.
+        var permission = dryRun ? ActionBrowse.ActionLetter : ActionDelete.ActionLetter;
+        if (!await IsAllowedAsync(user, form, permission))
+        {
+            return Forbidden<PurgeSubmissionsResponseModel>(dryRun ? "browse" : "delete submissions of", form);
         }
 
         var query = SubmissionQuery(null, null, olderThan);
@@ -412,7 +521,7 @@ public class UFormKitManagementService : IUFormKitManagementService
 
             foreach (var submission in batch)
             {
-                if (!_contentService.MoveToRecycleBin(submission, userId).Success)
+                if (!_contentService.MoveToRecycleBin(submission, user.Id).Success)
                 {
                     return UFormKitResult<PurgeSubmissionsResponseModel>.Fail(
                         UFormKitOperationStatus.DeleteFailed,
@@ -424,6 +533,57 @@ public class UFormKitManagementService : IUFormKitManagementService
         }
 
         return UFormKitResult<PurgeSubmissionsResponseModel>.Ok(new PurgeSubmissionsResponseModel { FormId = formId, Count = deleted, DryRun = false });
+    }
+
+    // ---------------------------------------------------------------- permissions
+
+    private async Task<bool> IsAllowedAsync(IUser user, IContent content, string permission) =>
+        await _contentPermissionService.AuthorizeAccessAsync(user, content.Key, permission) == ContentAuthorizationStatus.Success;
+
+    private async Task<List<IContent>> WhereAllowedAsync(IUser user, IEnumerable<IContent> items, string permission)
+    {
+        var allowed = new List<IContent>();
+        foreach (var item in items)
+        {
+            if (await IsAllowedAsync(user, item, permission))
+            {
+                allowed.Add(item);
+            }
+        }
+
+        return allowed;
+    }
+
+    private static UFormKitResult<T> Forbidden<T>(string action, IContent content) =>
+        UFormKitResult<T>.Fail(UFormKitOperationStatus.Forbidden, $"You don't have permission to {action} document {content.Key}.");
+
+    /// <summary>
+    ///     Two existing UFormKit features reach beyond the form: <c>query:</c> options run SQL on the site
+    ///     database and show the results on the public page, and file attachment paths can name any file
+    ///     the site can read. Only administrators may add either through the API; values already on the
+    ///     form can be sent back unchanged.
+    /// </summary>
+    private static string? ServerAccessProblem(IContent form, string? template, string? fileAttachments)
+    {
+        if (template is not null)
+        {
+            var existing = TemplateValidator.DatabaseQueries(TemplateValidator.ScanTags(Get(form, UFormKitAliases.Form.Template) ?? string.Empty)).ToHashSet();
+            if (TemplateValidator.DatabaseQueries(TemplateValidator.ScanTags(template)).Any(q => !existing.Contains(q)))
+            {
+                return "Only administrators can add select options loaded with \"query:\", because they run SQL on the site database.";
+            }
+        }
+
+        if (fileAttachments is not null)
+        {
+            var existing = TemplateValidator.AttachmentPathsOutsideWebRoot(Get(form, UFormKitAliases.Form.FileAttachments)).ToHashSet();
+            if (TemplateValidator.AttachmentPathsOutsideWebRoot(fileAttachments).Any(p => !existing.Contains(p)))
+            {
+                return "Only administrators can attach files from outside the website's web root (rooted, drive or UNC paths, or paths with \"..\"). Use a path relative to the web root, such as media/brochure.pdf.";
+            }
+        }
+
+        return null;
     }
 
     // ---------------------------------------------------------------- helpers
@@ -447,7 +607,7 @@ public class UFormKitManagementService : IUFormKitManagementService
         return content is not null && !content.Trashed && content.ContentType.Alias == contentTypeAlias ? content : null;
     }
 
-    private IEnumerable<IContent> GetAllOfType(string contentTypeAlias)
+    private IEnumerable<IContent> GetAllOfType(string contentTypeAlias, IQuery<IContent>? query = null)
     {
         var contentType = _contentTypeService.Get(contentTypeAlias);
         if (contentType is null)
@@ -455,10 +615,11 @@ public class UFormKitManagementService : IUFormKitManagementService
             return Enumerable.Empty<IContent>();
         }
 
-        var query = _scopeProvider.CreateQuery<IContent>().Where(x => x.Trashed == false);
+        query ??= _scopeProvider.CreateQuery<IContent>().Where(x => x.Trashed == false);
         return _contentService.GetPagedOfType(contentType.Id, 0, int.MaxValue, out _, query, Ordering.By("name"));
     }
 
+    /// <remarks>Umbraco 17 stores dates in UTC; callers pass UTC values.</remarks>
     private IQuery<IContent> SubmissionQuery(DateTime? from, DateTime? to, DateTime? before)
     {
         var query = _scopeProvider.CreateQuery<IContent>().Where(x => x.Trashed == false);
@@ -485,8 +646,13 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     private static Ordering NewestFirst() => Ordering.By("createDate", Direction.Descending);
 
-    private UFormKitResult<FormResponseModel> ApplyChanges(IContent form, string? template, FormMailModel? mail, FormMessagesModel? messages, FormSettingsModel? settings)
+    private UFormKitResult<FormResponseModel> ApplyChanges(IContent form, string? template, FormMailModel? mail, FormMessagesModel? messages, FormSettingsModel? settings, IUser user)
     {
+        if (!user.IsAdmin() && ServerAccessProblem(form, template, mail?.FileAttachments) is { } problem)
+        {
+            return UFormKitResult<FormResponseModel>.Fail(UFormKitOperationStatus.Forbidden, problem);
+        }
+
         if (template is not null)
         {
             form.SetValue(UFormKitAliases.Form.Template, template);
@@ -560,7 +726,7 @@ public class UFormKitManagementService : IUFormKitManagementService
         {
             var invalid = result.InvalidProperties?.Select(p => p.Alias).ToList() ?? new List<string>();
             var detail = invalid.Count > 0 ? $" Missing or invalid properties: {string.Join(", ", invalid)}." : string.Empty;
-            return UFormKitResult<FormResponseModel>.Fail(UFormKitOperationStatus.PublishFailed, $"The form was saved but not published ({result.Result}).{detail}");
+            return UFormKitResult<FormResponseModel>.Fail(UFormKitOperationStatus.PublishFailed, $"Form {form.Key} was saved but not published ({result.Result}).{detail}");
         }
 
         return UFormKitResult<FormResponseModel>.Ok(MapForm(_contentService.GetById(form.Key) ?? form));
@@ -568,6 +734,9 @@ public class UFormKitManagementService : IUFormKitManagementService
 
     private static UFormKitResult<T> FormNotFound<T>(Guid id) =>
         UFormKitResult<T>.Fail(UFormKitOperationStatus.FormNotFound, $"No UForm Kit form with id {id}.");
+
+    private static UFormKitResult<T> SubmissionNotFound<T>(Guid id) =>
+        UFormKitResult<T>.Fail(UFormKitOperationStatus.SubmissionNotFound, $"No submission with id {id}.");
 
     private static void SetIfNotNull(IContent content, string alias, string? value)
     {
@@ -680,11 +849,22 @@ public class UFormKitManagementService : IUFormKitManagementService
             Id = submission.Key,
             FormId = formKey,
             CreateDate = submission.CreateDate,
-            SentAt = submission.GetValue<string>(UFormKitAliases.Submission.SentAt),
+            SentAt = FormatSentAt(submission.GetValue(UFormKitAliases.Submission.SentAt)),
             Message = message,
             MessageText = WebUtility.HtmlDecode(message.Replace("<br />", "\n")),
         };
     }
+
+    /// <summary>
+    ///     The sent time is a datetime Label holding the server's local time. Read as a string it is
+    ///     formatted with the server culture (12/7/2026 2:32:28 PM), so format it the way it was written.
+    /// </summary>
+    private static string? FormatSentAt(object? value) => value switch
+    {
+        DateTime dateTime => dateTime.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
+        null => null,
+        _ => value.ToString(),
+    };
 
     private sealed record MessageAccessor(Func<FormMessagesModel, string?> Get, Action<FormMessagesModel, string?> Set);
 

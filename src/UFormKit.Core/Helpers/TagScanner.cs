@@ -7,9 +7,25 @@ namespace UFormKit.Helpers
 {
     public static class TagScanner
     {
+        /// <summary>The form tag types the front end renders; anything else in brackets is shown as text.</summary>
+        public static readonly IReadOnlyList<string> TagNames = new[] { "text", "email", "url", "tel", "number", "range", "date", "textarea", "select", "checkbox", "radio", "acceptance", "file", "submit", "hidden", "count" };
+
+        /// <summary>A tag's names and options may only use these characters; anything else must be in a quoted value.</summary>
+        private const string AttributePattern = @"^([-+*=0-9a-zA-Z:.!?#$&@_/|% \r\n\t]*?)((?:[\r\n\t ]*""[^""]*""|[\r\n\t ]*'[^']*')*)$";
+
+        /// <summary>
+        ///     Whether <see cref="ParseAtts" /> can split a tag's attribute text into names, options and values.
+        ///     When it cannot, the whole text becomes one value and the tag has no name.
+        /// </summary>
+        public static bool CanParseAtts(string text) =>
+            Regex.IsMatch(Normalize(text), AttributePattern, RegexOptions.Multiline);
+
+        private static string Normalize(string text) =>
+            Regex.Replace(text, "[\x00a0\x200b]+", " ", RegexOptions.Compiled | RegexOptions.Multiline).Trim();
+
         public static string tagRegex()
         {
-            var tagNames = new List<string> { "text", "email", "url", "tel", "number", "range", "date", "textarea", "select", "checkbox", "radio", "acceptance", "file", "submit", "hidden", "count" };
+            var tagNames = TagNames;
 
             var tagRegexp = string.Join("|", tagNames.Select(tagName => $"{Regex.Escape(tagName)}|{Regex.Escape(tagName + "*")}"));
             return "(\\[?)"
@@ -21,10 +37,9 @@ namespace UFormKit.Helpers
 
         public static AttributeResult ParseAtts(string text)
         {
-            text = Regex.Replace(text, "[\x00a0\x200b]+", " ", RegexOptions.Compiled | RegexOptions.Multiline);
-            text = text.Trim();
+            text = Normalize(text);
 
-            string pattern = @"^([-+*=0-9a-zA-Z:.!?#$&@_/|% \r\n\t]*?)((?:[\r\n\t ]*""[^""]*""|[\r\n\t ]*'[^']*')*)$";
+            string pattern = AttributePattern;
             AttributeResult atts = new AttributeResult();
 
             Match match = Regex.Match(text, pattern, RegexOptions.Multiline);

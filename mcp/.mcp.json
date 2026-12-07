@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "uformkit": {
+      "command": "node",
+      "args": ["--env-file=.env", "./dist/index.js"]
+    }
+  }
+}

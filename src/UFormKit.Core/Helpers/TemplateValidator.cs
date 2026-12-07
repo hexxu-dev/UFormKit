@@ -22,6 +22,9 @@ namespace UFormKit.Helpers
         // A mail tag is a bracketed token without whitespace: [your-name], [_date].
         private static readonly Regex MailTagRegex = new Regex(@"\[([^\[\]\s""']+)\]", RegexOptions.Compiled);
 
+        // The shape of a form tag: a lowercase word that is followed by a * or by arguments.
+        private static readonly Regex TagLikeRegex = new Regex(@"(?<!\[)\[([a-z][a-z0-9_-]*)(?:\*[^\]]*|\s[^\]]*)\]", RegexOptions.Compiled);
+
         public static IReadOnlyList<ScannedTag> ScanTags(string? template)
         {
             var regex = new Regex(TagScanner.tagRegex());
@@ -29,6 +32,47 @@ namespace UFormKit.Helpers
                 .Cast<Match>()
                 .Select(TagScanner.PopulateTag)
                 .ToList();
+        }
+
+        /// <summary>
+        ///     Options written as a single <c>"query:&lt;SQL&gt;"</c> label. The front end runs that SQL on the
+        ///     site database every time the form is shown and puts the results on the public page.
+        /// </summary>
+        public static IEnumerable<string> DatabaseQueries(IEnumerable<ScannedTag> tags) =>
+            tags.Where(t => t.Labels != null && t.Labels.Count == 1 && t.Labels[0].Contains("query:"))
+                .Select(t => t.Labels[0]);
+
+        /// <summary>
+        ///     File attachment lines that name a server file outside the web root: rooted, drive and UNC
+        ///     paths, and paths with a <c>..</c> segment. The front end attaches such files to every mail.
+        /// </summary>
+        public static IEnumerable<string> AttachmentPathsOutsideWebRoot(string? fileAttachments)
+        {
+            if (string.IsNullOrWhiteSpace(fileAttachments))
+            {
+                yield break;
+            }
+
+            foreach (var line in fileAttachments!.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0))
+            {
+                var match = MailTagRegex.Match(line);
+                if (match.Success && match.Value == line)
+                {
+                    continue; // [file-field]: an uploaded file
+                }
+
+                // The front end reads a fully qualified path straight from the file system and maps only
+                // the rest into the web root. "/etc/passwd" is fully qualified on Linux, so any rooted
+                // path counts as outside, as do drive paths, UNC paths and ".." segments.
+                var isOutside = line.Contains(':')
+                    || line.StartsWith("/", StringComparison.Ordinal)
+                    || line.StartsWith("\\", StringComparison.Ordinal)
+                    || line.Split('/', '\\').Any(segment => segment.Trim() == "..");
+                if (isOutside)
+                {
+                    yield return line;
+                }
+            }
         }
 
         public static TemplateValidationResult Validate(TemplateValidationInput input)
@@ -53,10 +97,36 @@ namespace UFormKit.Helpers
                 result.Add(ValidationSeverity.Warning, "template.noSubmit", "The form template has no [submit] tag, so visitors cannot send the form.", "template");
             }
 
-            // Every field except submit needs a name; count shares its textarea's name.
-            foreach (var tag in tags.Where(t => t.BaseType != TagType.Submit && string.IsNullOrEmpty(t.RawName)))
+            // When a tag's names/options use other characters (ім'я, 名前), the whole text is read as one
+            // value and the tag loses its name; say why instead of only "no name".
+            var unreadable = new HashSet<int>();
+            var matches = new Regex(TagScanner.tagRegex()).Matches(input.Template).Cast<Match>().ToList();
+            for (var i = 0; i < matches.Count; i++)
             {
-                result.Add(ValidationSeverity.Error, "tag.missingName", $"A [{tag.Type}] tag has no name. Add one, for example [{tag.Type} field-name].", "template");
+                var attributes = matches[i].Groups[3].Value;
+                if (attributes.Trim().Length > 0 && !TagScanner.CanParseAtts(attributes))
+                {
+                    unreadable.Add(i);
+                    result.Add(ValidationSeverity.Error, "tag.unreadable", $"The tag {matches[i].Value} cannot be read: field names and options may only use ASCII letters, digits and - _ : . Put other text, such as labels, in quotes.", "template");
+                }
+            }
+
+            // Every field except submit needs a name; count shares its textarea's name.
+            for (var i = 0; i < tags.Count; i++)
+            {
+                if (tags[i].BaseType != TagType.Submit && string.IsNullOrEmpty(tags[i].RawName) && !unreadable.Contains(i))
+                {
+                    result.Add(ValidationSeverity.Error, "tag.missingName", $"A [{tags[i].Type}] tag has no name. Add one, for example [{tags[i].Type} field-name].", "template");
+                }
+            }
+
+            // [selectx topic] or [txt* name] has the shape of a form tag but is not one, so it is shown as text.
+            foreach (Match candidate in TagLikeRegex.Matches(input.Template))
+            {
+                if (!TagScanner.TagNames.Contains(candidate.Groups[1].Value))
+                {
+                    result.Add(ValidationSeverity.Warning, "tag.unknownType", $"{candidate.Value} is not a form tag, so visitors see it as text. Form tag types are: {string.Join(", ", TagScanner.TagNames)}.", "template");
+                }
             }
 
             var fieldTags = tags
@@ -86,6 +156,11 @@ namespace UFormKit.Helpers
                 result.Add(ValidationSeverity.Warning, "tag.hiddenNoValue", $"[hidden {tag.RawName}] has no value.", "template");
             }
 
+            if (DatabaseQueries(tags).Any())
+            {
+                result.Add(ValidationSeverity.Warning, "tag.databaseQuery", "Options loaded with \"query:\" run that SQL on the site database each time the form is shown, and the results appear on the public page. Only administrators can save them through the Management API.", "template");
+            }
+
             var fieldNames = new HashSet<string>(fieldTags.Select(t => t.RawName), StringComparer.Ordinal);
             CheckMailFields(input, fieldNames, result);
             CheckAttachments(input, tags, result);
@@ -110,7 +185,7 @@ namespace UFormKit.Helpers
             var mailFields = new (string Field, string? Value, bool Required)[]
             {
                 ("to", input.To, input.CheckRequiredMailFields),
-                ("from", input.From, false),
+                ("from", input.From, input.CheckRequiredMailFields),
                 ("subject", input.Subject, input.CheckRequiredMailFields),
                 ("messageBody", input.MessageBody, input.CheckRequiredMailFields),
                 ("replyTo", input.ReplyTo, false),
@@ -145,6 +220,11 @@ namespace UFormKit.Helpers
             if (string.IsNullOrWhiteSpace(input.FileAttachments))
             {
                 return;
+            }
+
+            foreach (var path in AttachmentPathsOutsideWebRoot(input.FileAttachments))
+            {
+                result.Add(ValidationSeverity.Warning, "attachments.outsideWebRoot", $"File attachments include {path}, a file outside the website's web root that is attached to every mail. Use a path relative to the web root, such as media/brochure.pdf. Only administrators can save other paths through the Management API.", "fileAttachments");
             }
 
             var fileFields = new HashSet<string>(tags.Where(t => t.BaseType == TagType.File).Select(t => t.RawName));

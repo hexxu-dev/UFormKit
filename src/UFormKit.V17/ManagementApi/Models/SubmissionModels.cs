@@ -5,10 +5,10 @@ public class SubmissionResponseModel
     public Guid Id { get; set; }
     public Guid FormId { get; set; }
 
-    /// <summary>When the submission was stored.</summary>
+    /// <summary>When the submission was stored (UTC).</summary>
     public DateTime CreateDate { get; set; }
 
-    /// <summary>The sent time recorded by UFormKit (<c>dateAndTimeOfAMessage</c>), server local time.</summary>
+    /// <summary>The sent time recorded by UFormKit (<c>dateAndTimeOfAMessage</c>) as <c>yyyy-MM-dd HH:mm:ss</c>, in the server's local time.</summary>
     public string? SentAt { get; set; }
 
     /// <summary>The email body as stored, with line breaks as <c>&lt;br /&gt;</c>.</summary>
@@ -22,7 +22,7 @@ public class PurgeSubmissionsRequestModel
 {
     /// <summary>Delete submissions stored before this moment. Required, so a purge never empties a form by accident.</summary>
     [System.ComponentModel.DataAnnotations.Required]
-    public DateTime? OlderThan { get; set; }
+    public DateTimeOffset? OlderThan { get; set; }
 
     /// <summary>Only count what would be deleted.</summary>
     public bool DryRun { get; set; }

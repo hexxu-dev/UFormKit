@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+
+# Local credentials
+.env
+.env.*
+!.env.example
+
+# Tooling
+.claude/settings.local.json

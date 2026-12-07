@@ -7,7 +7,7 @@ using Umbraco.Cms.Api.Common.Attributes;
 using Umbraco.Cms.Api.Common.ViewModels.Pagination;
 using Umbraco.Cms.Api.Management.Controllers;
 using Umbraco.Cms.Api.Management.Routing;
-using Umbraco.Cms.Core;
+using Umbraco.Cms.Core.Models.Membership;
 using Umbraco.Cms.Core.Security;
 using Umbraco.Cms.Web.Common.Authorization;
 using UFormKit.ManagementApi.Models;
@@ -18,7 +18,8 @@ namespace UFormKit.ManagementApi.Controllers;
 /// <summary>
 ///     Base for the UFormKit Management API: <c>/umbraco/management/api/v1/uformkit/...</c>,
 ///     authenticated like the rest of the Management API (backoffice users and API users),
-///     and limited to users with access to the Content section, where forms live.
+///     and limited to users with access to the Content section, where forms live. The service
+///     then checks the user's start nodes and permissions on each form, folder and submission.
 /// </summary>
 [ApiController]
 [ApiVersion("1.0")]
@@ -38,15 +39,17 @@ public abstract class UFormKitControllerBase : ManagementApiControllerBase
 
     protected IUFormKitManagementService Service { get; }
 
-    /// <summary>The calling user's id, recorded in the audit trail of every change.</summary>
-    protected int CurrentUserId => _backOfficeSecurityAccessor.BackOfficeSecurity?.CurrentUser?.Id ?? Constants.Security.SuperUserId;
+    /// <summary>The calling user: their permissions are checked, and their id goes in the audit trail.</summary>
+    protected IUser CurrentUser => _backOfficeSecurityAccessor.BackOfficeSecurity?.CurrentUser
+        ?? throw new InvalidOperationException("The UFormKit Management API requires an authenticated backoffice user.");
 
     protected IActionResult Failure<T>(UFormKitResult<T> result)
     {
         var status = result.Status switch
         {
             UFormKitOperationStatus.FormNotFound or UFormKitOperationStatus.FolderNotFound or UFormKitOperationStatus.SubmissionNotFound => StatusCodes.Status404NotFound,
-            UFormKitOperationStatus.FolderRequired or UFormKitOperationStatus.RedirectPageNotFound or UFormKitOperationStatus.InvalidPaging => StatusCodes.Status400BadRequest,
+            UFormKitOperationStatus.FolderRequired or UFormKitOperationStatus.RedirectPageNotFound or UFormKitOperationStatus.InvalidPaging or UFormKitOperationStatus.InvalidName => StatusCodes.Status400BadRequest,
+            UFormKitOperationStatus.Forbidden => StatusCodes.Status403Forbidden,
             _ => StatusCodes.Status422UnprocessableEntity,
         };
 
@@ -77,15 +80,15 @@ public class UFormKitFolderController : UFormKitControllerBase
     /// <summary>Lists the UForm Kit folders that forms are created in.</summary>
     [HttpGet("folder")]
     [ProducesResponseType<List<FormFolderResponseModel>>(StatusCodes.Status200OK)]
-    public IActionResult GetFolders() => Ok(Service.GetFolders());
+    public async Task<IActionResult> GetFolders() => Ok(await Service.GetFoldersAsync(CurrentUser));
 
     /// <summary>Creates and publishes a UForm Kit folder at the content root.</summary>
     [HttpPost("folder")]
     [ProducesResponseType<FormFolderResponseModel>(StatusCodes.Status201Created)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult CreateFolder([FromBody] CreateFolderRequestModel request)
+    public async Task<IActionResult> CreateFolder([FromBody] CreateFolderRequestModel request)
     {
-        var result = Service.CreateFolder(request.Name, CurrentUserId);
+        var result = await Service.CreateFolderAsync(request.Name, CurrentUser);
         return result.Success ? StatusCode(StatusCodes.Status201Created, result.Value) : Failure(result);
     }
 }
@@ -106,9 +109,9 @@ public class UFormKitFormController : UFormKitControllerBase
     [ProducesResponseType<PagedViewModel<FormSummaryResponseModel>>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult GetForms(int skip = 0, int take = 100, Guid? folderId = null, string? filter = null)
+    public async Task<IActionResult> GetForms(int skip = 0, int take = 100, Guid? folderId = null, string? filter = null)
     {
-        var result = Service.GetForms(skip, take, folderId, filter);
+        var result = await Service.GetFormsAsync(skip, take, folderId, filter, CurrentUser);
         return result.Success
             ? Ok(new PagedViewModel<FormSummaryResponseModel> { Total = result.Value.Total, Items = result.Value.Items })
             : Failure(result);
@@ -118,12 +121,10 @@ public class UFormKitFormController : UFormKitControllerBase
     [HttpGet("form/{id:guid}")]
     [ProducesResponseType<FormResponseModel>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult GetForm(Guid id)
+    public async Task<IActionResult> GetForm(Guid id)
     {
-        var form = Service.GetForm(id);
-        return form is null
-            ? Problem(title: nameof(UFormKitOperationStatus.FormNotFound), detail: $"No UForm Kit form with id {id}.", statusCode: StatusCodes.Status404NotFound)
-            : Ok(form);
+        var result = await Service.GetFormAsync(id, CurrentUser);
+        return result.Success ? Ok(result.Value) : Failure(result);
     }
 
     /// <summary>
@@ -135,9 +136,9 @@ public class UFormKitFormController : UFormKitControllerBase
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult CreateForm([FromBody] CreateFormRequestModel request)
+    public async Task<IActionResult> CreateForm([FromBody] CreateFormRequestModel request)
     {
-        var result = Service.CreateForm(request, CurrentUserId);
+        var result = await Service.CreateFormAsync(request, CurrentUser);
         return result.Success ? StatusCode(StatusCodes.Status201Created, result.Value) : Failure(result);
     }
 
@@ -147,9 +148,9 @@ public class UFormKitFormController : UFormKitControllerBase
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult UpdateForm(Guid id, [FromBody] UpdateFormRequestModel request)
+    public async Task<IActionResult> UpdateForm(Guid id, [FromBody] UpdateFormRequestModel request)
     {
-        var result = Service.UpdateForm(id, request, CurrentUserId);
+        var result = await Service.UpdateFormAsync(id, request, CurrentUser);
         return result.Success ? Ok(result.Value) : Failure(result);
     }
 
@@ -158,9 +159,9 @@ public class UFormKitFormController : UFormKitControllerBase
     [ProducesResponseType<FormResponseModel>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult PublishForm(Guid id)
+    public async Task<IActionResult> PublishForm(Guid id)
     {
-        var result = Service.PublishForm(id, CurrentUserId);
+        var result = await Service.PublishFormAsync(id, CurrentUser);
         return result.Success ? Ok(result.Value) : Failure(result);
     }
 
@@ -168,9 +169,9 @@ public class UFormKitFormController : UFormKitControllerBase
     [HttpGet("form/{id:guid}/validation")]
     [ProducesResponseType<TemplateValidationResponseModel>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult ValidateForm(Guid id)
+    public async Task<IActionResult> ValidateForm(Guid id)
     {
-        var result = Service.ValidateForm(id);
+        var result = await Service.ValidateFormAsync(id, CurrentUser);
         return result.Success ? Ok(result.Value) : Failure(result);
     }
 
@@ -191,31 +192,35 @@ public class UFormKitSubmissionController : UFormKitControllerBase
     /// <param name="formId">The form.</param>
     /// <param name="skip">Must be a multiple of <paramref name="take" />.</param>
     /// <param name="take">Page size.</param>
-    /// <param name="from">Only submissions stored at or after this moment.</param>
-    /// <param name="to">Only submissions stored at or before this moment.</param>
+    /// <param name="from">Only submissions stored at or after this moment (ISO 8601 with an offset, for example 2026-01-31T00:00:00Z).</param>
+    /// <param name="to">Only submissions stored at or before this moment (ISO 8601 with an offset).</param>
     [HttpGet("form/{formId:guid}/submission")]
     [ProducesResponseType<PagedViewModel<SubmissionResponseModel>>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult GetSubmissions(Guid formId, int skip = 0, int take = 100, DateTime? from = null, DateTime? to = null)
+    public async Task<IActionResult> GetSubmissions(Guid formId, int skip = 0, int take = 100, DateTimeOffset? from = null, DateTimeOffset? to = null)
     {
-        var result = Service.GetSubmissions(formId, skip, take, from, to);
+        var result = await Service.GetSubmissionsAsync(formId, skip, take, from?.UtcDateTime, to?.UtcDateTime, CurrentUser);
         return result.Success
             ? Ok(new PagedViewModel<SubmissionResponseModel> { Total = result.Value.Total, Items = result.Value.Items })
             : Failure(result);
     }
 
-    /// <summary>Exports all of a form's submissions (optionally within a date range) as CSV or JSON.</summary>
+    /// <summary>
+    ///     Exports a form's submissions (optionally within a date range) as CSV or JSON, up to
+    ///     <see cref="UFormKitManagementService.MaxExportSubmissions" />; more returns 422 TooManySubmissions.
+    /// </summary>
     /// <param name="formId">The form.</param>
     /// <param name="format"><c>csv</c> (default) or <c>json</c>.</param>
-    /// <param name="from">Only submissions stored at or after this moment.</param>
-    /// <param name="to">Only submissions stored at or before this moment.</param>
+    /// <param name="from">Only submissions stored at or after this moment (ISO 8601 with an offset, for example 2026-01-31T00:00:00Z).</param>
+    /// <param name="to">Only submissions stored at or before this moment (ISO 8601 with an offset).</param>
     [HttpGet("form/{formId:guid}/submission/export")]
     [Produces("text/csv", "application/json")]
     [ProducesResponseType<FileContentResult>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult ExportSubmissions(Guid formId, string format = "csv", DateTime? from = null, DateTime? to = null)
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
+    public async Task<IActionResult> ExportSubmissions(Guid formId, string format = "csv", DateTimeOffset? from = null, DateTimeOffset? to = null)
     {
         var isJson = string.Equals(format, "json", StringComparison.OrdinalIgnoreCase);
         if (!isJson && !string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
@@ -223,7 +228,7 @@ public class UFormKitSubmissionController : UFormKitControllerBase
             return Problem(title: "InvalidFormat", detail: "format must be csv or json.", statusCode: StatusCodes.Status400BadRequest);
         }
 
-        var result = Service.GetAllSubmissions(formId, from, to);
+        var result = await Service.GetAllSubmissionsAsync(formId, from?.UtcDateTime, to?.UtcDateTime, CurrentUser);
         if (!result.Success)
         {
             return Failure(result);
@@ -243,9 +248,9 @@ public class UFormKitSubmissionController : UFormKitControllerBase
     [ProducesResponseType<PurgeSubmissionsResponseModel>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult PurgeSubmissions(Guid formId, [FromBody] PurgeSubmissionsRequestModel request)
+    public async Task<IActionResult> PurgeSubmissions(Guid formId, [FromBody] PurgeSubmissionsRequestModel request)
     {
-        var result = Service.PurgeSubmissions(formId, request.OlderThan!.Value, request.DryRun, CurrentUserId);
+        var result = await Service.PurgeSubmissionsAsync(formId, request.OlderThan!.Value.UtcDateTime, request.DryRun, CurrentUser);
         return result.Success ? Ok(result.Value) : Failure(result);
     }
 
@@ -253,12 +258,10 @@ public class UFormKitSubmissionController : UFormKitControllerBase
     [HttpGet("submission/{id:guid}")]
     [ProducesResponseType<SubmissionResponseModel>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-    public IActionResult GetSubmission(Guid id)
+    public async Task<IActionResult> GetSubmission(Guid id)
     {
-        var submission = Service.GetSubmission(id);
-        return submission is null
-            ? Problem(title: nameof(UFormKitOperationStatus.SubmissionNotFound), detail: $"No submission with id {id}.", statusCode: StatusCodes.Status404NotFound)
-            : Ok(submission);
+        var result = await Service.GetSubmissionAsync(id, CurrentUser);
+        return result.Success ? Ok(result.Value) : Failure(result);
     }
 
     /// <summary>Moves one submission to the recycle bin.</summary>
@@ -266,9 +269,9 @@ public class UFormKitSubmissionController : UFormKitControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
-    public IActionResult DeleteSubmission(Guid id)
+    public async Task<IActionResult> DeleteSubmission(Guid id)
     {
-        var result = Service.DeleteSubmission(id, CurrentUserId);
+        var result = await Service.DeleteSubmissionAsync(id, CurrentUser);
         return result.Success ? Ok() : Failure(result);
     }
 
